@@ -53,6 +53,7 @@ traffic_alert:
 
 # 告警过滤规则配置
 filter:
+  rules: []
   alert_name:
     include: []
     exclude: []
@@ -76,12 +77,13 @@ kafka_monitor:
 // ConfigManager provides thread-safe configuration access, atomic persistence,
 // environment variable overrides, and hot-reload callbacks.
 type ConfigManager struct {
-	mu           sync.RWMutex
-	path         string
-	config       *AppConfig
-	rawYAML      string
-	envOverrides []string
-	callbacks    []func(*AppConfig)
+	mu             sync.RWMutex
+	path           string
+	config         *AppConfig
+	rawYAML        string
+	envOverrides   []string
+	overriddenVars []string
+	callbacks      []func(*AppConfig)
 }
 
 // NewConfigManager loads or initializes configuration from path (or ALERT_WEBHOOK_CONFIG / ./config.yaml).
@@ -120,12 +122,14 @@ func NewConfigManager(path string) (*ConfigManager, error) {
 	effective := cfg.Clone()
 	overrides := applyEnvOverrides(effective)
 	effective.ApplyDefaults()
+	overriddenVars := diffEnvOverrides(cfg, effective, overrides)
 
 	mgr := &ConfigManager{
-		path:         resolvedPath,
-		config:       effective,
-		rawYAML:      string(rawBytes),
-		envOverrides: overrides,
+		path:           resolvedPath,
+		config:         effective,
+		rawYAML:        string(rawBytes),
+		envOverrides:   overrides,
+		overriddenVars: overriddenVars,
 	}
 	SyncGlobals(effective)
 	return mgr, nil
@@ -157,6 +161,14 @@ func (m *ConfigManager) EnvOverrides() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return append([]string{}, m.envOverrides...)
+}
+
+// OverriddenEnvVars returns the subset of active environment variables that actually altered
+// saved config fields after reload/update.
+func (m *ConfigManager) OverriddenEnvVars() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string{}, m.overriddenVars...)
 }
 
 // Validate checks cfg and returns all validation errors and warnings.
@@ -245,12 +257,14 @@ func (m *ConfigManager) Reload() ([]ValidationIssue, error) {
 	effective := parsed.Clone()
 	overrides := applyEnvOverrides(effective)
 	effective.ApplyDefaults()
+	overriddenVars := diffEnvOverrides(&parsed, effective, overrides)
 	effectiveIssues := ValidateConfig(effective)
 
 	m.mu.Lock()
 	m.config = effective
 	m.rawYAML = string(data)
 	m.envOverrides = overrides
+	m.overriddenVars = overriddenVars
 	callbacks := append([]func(*AppConfig){}, m.callbacks...)
 	m.mu.Unlock()
 
@@ -274,6 +288,7 @@ func (m *ConfigManager) commitConfig(diskCfg *AppConfig, rawYAML string, _ []Val
 	effective := diskCfg.Clone()
 	overrides := applyEnvOverrides(effective)
 	effective.ApplyDefaults()
+	overriddenVars := diffEnvOverrides(diskCfg, effective, overrides)
 	effectiveIssues := ValidateConfig(effective)
 
 	m.mu.Lock()
@@ -284,6 +299,7 @@ func (m *ConfigManager) commitConfig(diskCfg *AppConfig, rawYAML string, _ []Val
 	m.config = effective
 	m.rawYAML = rawYAML
 	m.envOverrides = overrides
+	m.overriddenVars = overriddenVars
 	callbacks := append([]func(*AppConfig){}, m.callbacks...)
 	m.mu.Unlock()
 
@@ -336,8 +352,10 @@ func applyEnvOverrides(cfg *AppConfig) []string {
 		overrides = append(overrides, "ALERT_WEBHOOK_LOG_DIR")
 	}
 
-	// Only auto-populate cfg.Clients from env URLs if client list was not explicitly set.
+	// Only auto-populate cfg.Clients from env URLs on zero-config setups where client list is empty
+	// and no valid notifier target has been saved yet (so disabling the last channel stays disabled).
 	clientsWereEmpty := len(cfg.Clients) == 0
+	hasExistingConfiguredNotifier := hasAnyConfiguredNotifierURL(cfg)
 	notifierEnvMap := []struct {
 		singularVar string
 		pluralVar   string
@@ -362,15 +380,31 @@ func applyEnvOverrides(cfg *AppConfig) []string {
 			}
 		}
 		if len(mergedURLs) > 0 {
+			existingByURL := make(map[string][]WebhookTarget)
+			for _, prev := range cfg.Notifiers[item.client].AllTargets() {
+				key := strings.TrimSpace(prev.URL)
+				if key != "" {
+					existingByURL[key] = append(existingByURL[key], prev)
+				}
+			}
 			targets := make([]WebhookTarget, 0, len(mergedURLs))
 			for _, u := range mergedURLs {
-				targets = append(targets, WebhookTarget{URL: u})
+				target := WebhookTarget{URL: u}
+				if queue := existingByURL[u]; len(queue) > 0 {
+					prev := queue[0]
+					existingByURL[u] = queue[1:]
+					target.Name = strings.TrimSpace(prev.Name)
+					if prev.Enabled != nil {
+						target.Enabled = boolPtr(*prev.Enabled)
+					}
+				}
+				targets = append(targets, target)
 			}
 			cfg.Notifiers[item.client] = NotifierConfig{
 				WebhookURL: mergedURLs[0],
 				Webhooks:   targets,
 			}
-			if clientsWereEmpty && !slices.Contains(cfg.Clients, item.client) {
+			if clientsWereEmpty && !hasExistingConfiguredNotifier && !slices.Contains(cfg.Clients, item.client) {
 				cfg.Clients = append(cfg.Clients, item.client)
 			}
 		}
@@ -426,6 +460,127 @@ func applyEnvOverrides(cfg *AppConfig) []string {
 	}
 
 	return overrides
+}
+
+func hasAnyConfiguredNotifierURL(cfg *AppConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, n := range cfg.Notifiers {
+		for _, t := range n.AllTargets() {
+			if IsConfiguredWebhookURL(t.URL) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func webhookTargetsEqual(a, b []WebhookTarget) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if strings.TrimSpace(a[i].Name) != strings.TrimSpace(b[i].Name) {
+			return false
+		}
+		if strings.TrimSpace(a[i].URL) != strings.TrimSpace(b[i].URL) {
+			return false
+		}
+		if a[i].IsEnabled() != b[i].IsEnabled() {
+			return false
+		}
+	}
+	return true
+}
+
+func diffEnvOverrides(diskCfg, effective *AppConfig, activeOverrides []string) []string {
+	if diskCfg == nil || effective == nil || len(activeOverrides) == 0 {
+		return []string{}
+	}
+	activeSet := make(map[string]bool, len(activeOverrides))
+	for _, v := range activeOverrides {
+		activeSet[v] = true
+	}
+
+	diff := make([]string, 0, len(activeOverrides))
+	addIfActive := func(envName string) {
+		if activeSet[envName] && !slices.Contains(diff, envName) {
+			diff = append(diff, envName)
+		}
+	}
+
+	if diskCfg.Server.Port != effective.Server.Port {
+		addIfActive("ALERT_WEBHOOK_PORT")
+	}
+	if diskCfg.Server.AuthToken != effective.Server.AuthToken {
+		for _, envName := range []string{"API_KEY", "ALERT_WEBHOOK_API_KEY", "ALERT_WEBHOOK_AUTH_TOKEN"} {
+			if activeSet[envName] {
+				addIfActive(envName)
+				break
+			}
+		}
+	}
+	if diskCfg.Server.DataDir != effective.Server.DataDir {
+		addIfActive("ALERT_WEBHOOK_DATA_DIR")
+	}
+	if diskCfg.Server.LogDir != effective.Server.LogDir {
+		addIfActive("ALERT_WEBHOOK_LOG_DIR")
+	}
+
+	notifierEnvMap := []struct {
+		singularVar string
+		pluralVar   string
+		client      string
+	}{
+		{"ALERT_WEBHOOK_WECHAT_URL", "ALERT_WEBHOOK_WECHAT_URLS", "wechat"},
+		{"ALERT_WEBHOOK_DINGTALK_URL", "ALERT_WEBHOOK_DINGTALK_URLS", "dingtalk"},
+		{"ALERT_WEBHOOK_FEISHU_URL", "ALERT_WEBHOOK_FEISHU_URLS", "feishu"},
+	}
+	for _, item := range notifierEnvMap {
+		if !activeSet[item.singularVar] && !activeSet[item.pluralVar] {
+			continue
+		}
+		targetsDiffer := !webhookTargetsEqual(
+			diskCfg.Notifiers[item.client].AllTargets(),
+			effective.Notifiers[item.client].AllTargets(),
+		)
+		clientDiffers := slices.Contains(diskCfg.Clients, item.client) != slices.Contains(effective.Clients, item.client)
+		if targetsDiffer || clientDiffers {
+			addIfActive(item.singularVar)
+			addIfActive(item.pluralVar)
+		}
+	}
+
+	if diskCfg.ClickHouse.Host != effective.ClickHouse.Host {
+		addIfActive("ALERT_WEBHOOK_CLICKHOUSE_HOST")
+	}
+	if diskCfg.ClickHouse.Port != effective.ClickHouse.Port {
+		addIfActive("ALERT_WEBHOOK_CLICKHOUSE_PORT")
+	}
+	if diskCfg.ClickHouse.Database != effective.ClickHouse.Database {
+		addIfActive("ALERT_WEBHOOK_CLICKHOUSE_DB")
+	}
+	if diskCfg.ClickHouse.Username != effective.ClickHouse.Username {
+		addIfActive("ALERT_WEBHOOK_CLICKHOUSE_USER")
+	}
+	if diskCfg.ClickHouse.Password != effective.ClickHouse.Password {
+		addIfActive("ALERT_WEBHOOK_CLICKHOUSE_PASSWORD")
+	}
+	if diskCfg.TrafficAlert.Enabled != effective.TrafficAlert.Enabled {
+		addIfActive("ALERT_WEBHOOK_TRAFFIC_ENABLED")
+	}
+	if diskCfg.KafkaMonitor.Enabled != effective.KafkaMonitor.Enabled {
+		addIfActive("ALERT_WEBHOOK_KAFKA_ENABLED")
+	}
+	if diskCfg.KafkaMonitor.KafkaUIURL != effective.KafkaMonitor.KafkaUIURL {
+		addIfActive("ALERT_WEBHOOK_KAFKA_UI_URL")
+	}
+	if diskCfg.KafkaMonitor.ClusterName != effective.KafkaMonitor.ClusterName {
+		addIfActive("ALERT_WEBHOOK_KAFKA_CLUSTER")
+	}
+
+	return diff
 }
 
 // parseEnvWebhookURLs splits a comma- or newline-delimited env var value into trimmed, deduplicated URLs.

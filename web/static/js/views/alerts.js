@@ -156,6 +156,7 @@ export function mountAlerts(root, ctx) {
               <td><span class="pill ${del.pillClass}">${escapeHtml(del.label)}</span></td>
               <td>${renderDeliveryPills(rec.deliveries)}</td>
               <td style="text-align:right;white-space:nowrap;">
+                <button class="btn btn-ghost btn-xs" type="button" data-block-idx="${idx}" title="基于该告警创建过滤规则">屏蔽</button>
                 <button class="btn btn-ghost btn-xs" type="button" data-view-idx="${idx}">详情</button>
               </td>
             </tr>
@@ -163,6 +164,16 @@ export function mountAlerts(root, ctx) {
         })
         .join('');
     }
+
+    tbody.querySelectorAll('[data-block-idx]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const rec = currentItems[Number(btn.dataset.blockIdx)];
+        if (rec) {
+          ctx.navigate('config', { force: true, params: { tab: 'filter', seedAlert: rec } });
+        }
+      });
+    });
 
     tbody.querySelectorAll('tr[data-idx]').forEach((row) => {
       row.addEventListener('click', () => {

@@ -183,9 +183,7 @@ func (t *TrafficAlertService) generateAndSendAlert(stat TrafficStats) bool {
 		Alerts: []template.Alert{alert},
 	}
 
-	alertName := alert.Labels["alertname"]
-	severity := alert.Labels["severity"]
-	decision := cfg.EvaluateAlertFilter(alertName, severity)
+	decision := cfg.EvaluateAlert(buildFilterInputFromAlert("traffic", data, alert))
 	if !decision.Allowed {
 		log.Printf("大流量告警 [%s] 被过滤规则拦截: %s", stat.Domain, decision.Reason)
 		if t.alertStore != nil {

@@ -19,14 +19,6 @@ var validDBNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 // SupportedClients lists all built-in notification channel identifiers.
 var SupportedClients = []string{"wechat", "dingtalk", "feishu"}
 
-// AlertFilter 告警过滤规则配置
-type AlertFilter struct {
-	// 基于告警名称的过滤规则
-	AlertName AlertNameFilter `yaml:"alert_name" json:"alert_name"`
-	// 基于告警级别的过滤规则
-	Severity SeverityFilter `yaml:"severity" json:"severity"`
-}
-
 // ClickHouseConfig ClickHouse数据库配置
 type ClickHouseConfig struct {
 	Host     string `yaml:"host" json:"host"`
@@ -68,22 +60,6 @@ type KafkaMonitorConfig struct {
 	MonitoredGroups []string `yaml:"monitored_groups" json:"monitored_groups"`
 	// 忽略的消费者组
 	IgnoredGroups []string `yaml:"ignored_groups" json:"ignored_groups"`
-}
-
-// AlertNameFilter 告警名称过滤规则
-type AlertNameFilter struct {
-	// 包含规则：只有在此列表中的告警名称才会被转发
-	Include []string `yaml:"include" json:"include"`
-	// 排除规则：在此列表中的告警名称不会被转发
-	Exclude []string `yaml:"exclude" json:"exclude"`
-}
-
-// SeverityFilter 告警级别过滤规则
-type SeverityFilter struct {
-	// 包含规则：只有在此列表中的告警级别才会被转发
-	Include []string `yaml:"include" json:"include"`
-	// 排除规则：在此列表中的告警级别不会被转发
-	Exclude []string `yaml:"exclude" json:"exclude"`
 }
 
 // WebhookTarget 单个 Webhook 推送目标配置
@@ -299,13 +275,6 @@ type AppConfig struct {
 	KafkaMonitor KafkaMonitorConfig        `yaml:"kafka_monitor" json:"kafka_monitor"`
 }
 
-// FilterDecision describes whether an alert passes filter rules and why.
-type FilterDecision struct {
-	Allowed bool   `json:"allowed"`
-	Reason  string `json:"reason"`
-	Rule    string `json:"rule,omitempty"`
-}
-
 // ValidationIssue represents a config validation error or warning.
 type ValidationIssue struct {
 	Field   string `json:"field"`
@@ -354,6 +323,7 @@ func DefaultAppConfig() *AppConfig {
 			LogDir:    "./logs",
 		},
 		Filter: AlertFilter{
+			Rules: []FilterRule{},
 			AlertName: AlertNameFilter{
 				Include: []string{},
 				Exclude: []string{},
@@ -427,18 +397,7 @@ func (c *AppConfig) ApplyDefaults() {
 	if strings.TrimSpace(c.Server.LogDir) == "" {
 		c.Server.LogDir = "./logs"
 	}
-	if c.Filter.AlertName.Include == nil {
-		c.Filter.AlertName.Include = []string{}
-	}
-	if c.Filter.AlertName.Exclude == nil {
-		c.Filter.AlertName.Exclude = []string{}
-	}
-	if c.Filter.Severity.Include == nil {
-		c.Filter.Severity.Include = []string{}
-	}
-	if c.Filter.Severity.Exclude == nil {
-		c.Filter.Severity.Exclude = []string{}
-	}
+	normalizeAlertFilter(&c.Filter)
 	if c.ClickHouse.Port == 0 {
 		c.ClickHouse.Port = 9000
 	}
@@ -470,6 +429,10 @@ func (c *AppConfig) Clone() *AppConfig {
 		copyCfg.Server.UIEnabled = boolPtr(*c.Server.UIEnabled)
 	}
 
+	copyCfg.Filter.Rules = make([]FilterRule, len(c.Filter.Rules))
+	for i, r := range c.Filter.Rules {
+		copyCfg.Filter.Rules[i] = r.Clone()
+	}
 	copyCfg.Filter.AlertName.Include = append([]string{}, c.Filter.AlertName.Include...)
 	copyCfg.Filter.AlertName.Exclude = append([]string{}, c.Filter.AlertName.Exclude...)
 	copyCfg.Filter.Severity.Include = append([]string{}, c.Filter.Severity.Include...)
@@ -703,6 +666,8 @@ func ValidateConfig(cfg *AppConfig) []ValidationIssue {
 		}
 	}
 
+	issues = append(issues, ValidateAlertFilter(cfg.Filter)...)
+
 	return issues
 }
 
@@ -759,121 +724,4 @@ func HasValidationErrors(issues []ValidationIssue) bool {
 		}
 	}
 	return false
-}
-
-// EvaluateAlertFilter evaluates alertName and severity against filter rules and returns a structured decision.
-func (c *AppConfig) EvaluateAlertFilter(alertName, severity string) FilterDecision {
-	if c == nil {
-		return FilterDecision{Allowed: true, Reason: "未配置过滤规则，默认放行"}
-	}
-
-	// 1. 告警名称排除规则（优先级最高）
-	for _, pattern := range c.Filter.AlertName.Exclude {
-		if matchesPattern(alertName, pattern) {
-			return FilterDecision{
-				Allowed: false,
-				Reason:  fmt.Sprintf("告警名称 %q 匹配排除规则 %q", alertName, pattern),
-				Rule:    "alert_name.exclude:" + pattern,
-			}
-		}
-	}
-
-	// 2. 告警名称包含规则
-	if len(c.Filter.AlertName.Include) > 0 {
-		matched := false
-		for _, pattern := range c.Filter.AlertName.Include {
-			if matchesPattern(alertName, pattern) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return FilterDecision{
-				Allowed: false,
-				Reason:  fmt.Sprintf("告警名称 %q 未匹配任何包含规则", alertName),
-				Rule:    "alert_name.include",
-			}
-		}
-	}
-
-	// 3. 告警级别排除规则
-	for _, pattern := range c.Filter.Severity.Exclude {
-		if matchesPattern(severity, pattern) {
-			return FilterDecision{
-				Allowed: false,
-				Reason:  fmt.Sprintf("告警级别 %q 匹配排除规则 %q", severity, pattern),
-				Rule:    "severity.exclude:" + pattern,
-			}
-		}
-	}
-
-	// 4. 告警级别包含规则
-	if len(c.Filter.Severity.Include) > 0 {
-		matched := false
-		for _, pattern := range c.Filter.Severity.Include {
-			if matchesPattern(severity, pattern) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return FilterDecision{
-				Allowed: false,
-				Reason:  fmt.Sprintf("告警级别 %q 未匹配任何包含规则", severity),
-				Rule:    "severity.include",
-			}
-		}
-	}
-
-	return FilterDecision{
-		Allowed: true,
-		Reason:  "通过所有过滤规则",
-	}
-}
-
-// ShouldSendAlert 根据过滤规则判断是否应该发送告警
-func (c *AppConfig) ShouldSendAlert(alertName, severity string) bool {
-	return c.EvaluateAlertFilter(alertName, severity).Allowed
-}
-
-// matchesPattern supports exact match and '*' wildcard matching.
-func matchesPattern(value, pattern string) bool {
-	if value == pattern {
-		return true
-	}
-	if strings.Contains(pattern, "*") {
-		return matchWildcard(value, pattern)
-	}
-	return false
-}
-
-// matchWildcard implements full '*' globbing across UTF-8 runes.
-func matchWildcard(value, pattern string) bool {
-	v := []rune(value)
-	p := []rune(pattern)
-
-	vi, pi := 0, 0
-	starIdx, matchIdx := -1, 0
-
-	for vi < len(v) {
-		if pi < len(p) && p[pi] == v[vi] {
-			vi++
-			pi++
-		} else if pi < len(p) && p[pi] == '*' {
-			starIdx = pi
-			matchIdx = vi
-			pi++
-		} else if starIdx != -1 {
-			pi = starIdx + 1
-			matchIdx++
-			vi = matchIdx
-		} else {
-			return false
-		}
-	}
-
-	for pi < len(p) && p[pi] == '*' {
-		pi++
-	}
-	return pi == len(p)
 }

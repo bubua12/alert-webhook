@@ -302,9 +302,7 @@ func (k *KafkaMonitorService) generateAndSendAlert(cfg *config.AppConfig, group 
 		Alerts: []template.Alert{alert},
 	}
 
-	alertName := alert.Labels["alertname"]
-	severity := alert.Labels["severity"]
-	decision := cfg.EvaluateAlertFilter(alertName, severity)
+	decision := cfg.EvaluateAlert(buildFilterInputFromAlert("kafka", data, alert))
 	if !decision.Allowed {
 		log.Printf("Kafka积压告警 [%s] 被过滤规则拦截: %s", group.GroupID, decision.Reason)
 		if k.alertStore != nil {

@@ -833,3 +833,392 @@ func TestLoadDotEnvAndAPIKeyPrecedence(t *testing.T) {
 		t.Fatalf("expected ALERT_WEBHOOK_API_KEY to win over ALERT_WEBHOOK_AUTH_TOKEN, got %q", got)
 	}
 }
+
+func TestEvaluateAlertMultidimensionalRules(t *testing.T) {
+	cfg := DefaultAppConfig()
+	cfg.Filter = AlertFilter{
+		Rules: []FilterRule{
+			{
+				Name:      "放行P0紧急告警",
+				Enabled:   boolPtr(true),
+				Action:    "allow",
+				Status:    "all",
+				MatchMode: "all",
+				Conditions: []FilterCondition{
+					{Field: "severity", Operator: "equals", Value: "P0"},
+				},
+			},
+			{
+				Name:      "屏蔽sis Pod告警中",
+				Enabled:   boolPtr(true),
+				Action:    "drop",
+				Status:    "firing",
+				MatchMode: "all",
+				Conditions: []FilterCondition{
+					{Field: "alert_name", Operator: "equals", Value: "KubePodNotReady"},
+					{Field: "any", Operator: "contains", Value: "syncplant-backend/syncplant-business-sis-"},
+				},
+			},
+			{
+				Name:      "已停用规则不应生效",
+				Enabled:   boolPtr(false),
+				Action:    "drop",
+				Status:    "all",
+				MatchMode: "all",
+				Conditions: []FilterCondition{
+					{Field: "any", Operator: "contains", Value: "KeepMe"},
+				},
+			},
+			{
+				Name:      "OR模式与大小写正则测试",
+				Enabled:   boolPtr(true),
+				Action:    "drop",
+				Status:    "all",
+				MatchMode: "any",
+				Conditions: []FilterCondition{
+					{Field: "description", Operator: "regex", Value: `^pod\s+legacy-[0-9]+|orphan-[0-9]+`, CaseSensitive: false},
+					{Field: "label", Key: "env", Operator: "equals", Value: "dev-exact", CaseSensitive: true},
+				},
+			},
+			{
+				Name:      "负向条件与Annotation匹配",
+				Enabled:   boolPtr(true),
+				Action:    "drop",
+				Status:    "firing",
+				MatchMode: "all",
+				Conditions: []FilterCondition{
+					{Field: "annotation", Key: "runbook", Operator: "wildcard", Value: "*ignore*"},
+					{Field: "any", Operator: "not_contains", Value: "vip-keep"},
+					{Field: "severity", Operator: "not_equals", Value: "P2"},
+				},
+			},
+		},
+		Severity: SeverityFilter{
+			Exclude: []string{"info", "none", "emergency"},
+		},
+	}
+	cfg.ApplyDefaults()
+
+	// 1. P0 allow rule beats severity.exclude ("emergency")
+	dec := cfg.EvaluateAlert(AlertFilterInput{
+		Status:    "firing",
+		AlertName: "AnyAlert",
+		Severity:  "emergency",
+	})
+	if !dec.Allowed || !strings.HasPrefix(dec.Rule, "rules[0]:allow:") {
+		t.Fatalf("expected allow rule for P0/emergency, got %+v", dec)
+	}
+
+	// 2. KubePodNotReady firing on syncplant-backend/syncplant-business-sis- in description -> dropped
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "firing",
+		AlertName:   "KubePodNotReady",
+		Severity:    "warning",
+		Description: "Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct has been in a non-ready state",
+	})
+	if dec.Allowed || !strings.HasPrefix(dec.Rule, "rules[1]:drop:") {
+		t.Fatalf("expected firing sis pod dropped, got %+v", dec)
+	}
+
+	// 3. Same pod in resolved state -> NOT dropped by firing-only rule, passes!
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "resolved",
+		AlertName:   "KubePodNotReady",
+		Severity:    "warning",
+		Description: "Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct resolved",
+	})
+	if !dec.Allowed {
+		t.Fatalf("expected resolved sis pod allowed, got %+v", dec)
+	}
+
+	// 4. Auto-combined namespace/pod labels match "any" even when description has no slash
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "firing",
+		AlertName:   "KubePodNotReady",
+		Severity:    "warning",
+		Description: "Pod not ready",
+		Labels: map[string]string{
+			"namespace": "syncplant-backend",
+			"pod":       "syncplant-business-sis-cb84bc8d4-45scf",
+		},
+	})
+	if dec.Allowed {
+		t.Fatalf("expected namespace+pod combined label match to drop alert, got %+v", dec)
+	}
+
+	// 5. Disabled rule must be skipped
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "firing",
+		AlertName:   "KeepMe",
+		Severity:    "critical",
+		Description: "KeepMe active",
+	})
+	if !dec.Allowed {
+		t.Fatalf("expected disabled rule skipped, got %+v", dec)
+	}
+
+	// 6. OR mode + regex alternation with CaseSensitive=false + case-sensitive label
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "firing",
+		AlertName:   "OrphanPod",
+		Severity:    "warning",
+		Description: "ORPHAN-123 found",
+	})
+	if dec.Allowed || !strings.HasPrefix(dec.Rule, "rules[3]:drop:") {
+		t.Fatalf("expected case-insensitive regex alternation match, got %+v", dec)
+	}
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:    "firing",
+		AlertName: "EnvCaseMismatch",
+		Severity:  "warning",
+		Labels:    map[string]string{"env": "DEV-EXACT"},
+	})
+	if !dec.Allowed {
+		t.Fatalf("expected case-sensitive label mismatch to pass, got %+v", dec)
+	}
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:    "firing",
+		AlertName: "EnvCaseExact",
+		Severity:  "warning",
+		Labels:    map[string]string{"env": "dev-exact"},
+	})
+	if dec.Allowed {
+		t.Fatalf("expected case-sensitive label exact match to drop, got %+v", dec)
+	}
+
+	// 7. Negative operators across multi-value fields ("any" and "severity" with P2 alias)
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "firing",
+		AlertName:   "NegTest",
+		Severity:    "critical",
+		Summary:     "normal summary",
+		Description: "contains vip-keep token",
+		Annotations: map[string]string{"runbook": "please-ignore-this"},
+	})
+	if !dec.Allowed {
+		t.Fatalf("expected not_contains on 'any' to fail when vip-keep is in description, got %+v", dec)
+	}
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "firing",
+		AlertName:   "NegTestSevP2",
+		Severity:    "warning",
+		Summary:     "normal summary",
+		Annotations: map[string]string{"runbook": "please-ignore-this"},
+	})
+	if !dec.Allowed {
+		t.Fatalf("expected severity not_equals P2 to fail when severity is warning, got %+v", dec)
+	}
+	dec = cfg.EvaluateAlert(AlertFilterInput{
+		Status:      "firing",
+		AlertName:   "NegTestDrop",
+		Severity:    "critical",
+		Summary:     "normal summary",
+		Annotations: map[string]string{"runbook": "please-ignore-this"},
+	})
+	if dec.Allowed || !strings.HasPrefix(dec.Rule, "rules[4]:drop:") {
+		t.Fatalf("expected negative conditions to match and drop, got %+v", dec)
+	}
+
+	// 8. Clone isolation
+	cloned := cfg.Clone()
+	*cloned.Filter.Rules[0].Enabled = false
+	cloned.Filter.Rules[1].Conditions[0].Value = "mutated"
+	if !cfg.Filter.Rules[0].IsEnabled() || cfg.Filter.Rules[1].Conditions[0].Value != "KubePodNotReady" {
+		t.Fatal("Clone() did not isolate Filter.Rules")
+	}
+
+	// 9. YAML and JSON roundtrip
+	yamlBytes, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal failed: %v", err)
+	}
+	var fromYAML AppConfig
+	if err := yaml.Unmarshal(yamlBytes, &fromYAML); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+	fromYAML.ApplyDefaults()
+	if len(fromYAML.Filter.Rules) != len(cfg.Filter.Rules) {
+		t.Fatalf("YAML roundtrip rules count mismatch: got %d, want %d", len(fromYAML.Filter.Rules), len(cfg.Filter.Rules))
+	}
+
+	jsonBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var fromJSON AppConfig
+	if err := json.Unmarshal(jsonBytes, &fromJSON); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	fromJSON.ApplyDefaults()
+	if len(fromJSON.Filter.Rules) != len(cfg.Filter.Rules) || fromJSON.Filter.Rules[1].Status != "firing" {
+		t.Fatalf("JSON roundtrip mismatch: %+v", fromJSON.Filter.Rules)
+	}
+}
+
+func TestValidateAlertFilter(t *testing.T) {
+	f := AlertFilter{
+		Rules: []FilterRule{
+			{
+				Name:      "bad-enums-and-conditions",
+				Enabled:   boolPtr(true),
+				Action:    "reject",
+				Status:    "unknown",
+				MatchMode: "xor",
+				Conditions: []FilterCondition{
+					{Field: "badfield", Operator: "badop", Value: ""},
+					{Field: "label", Key: "", Operator: "regex", Value: "[unclosed"},
+				},
+			},
+			{
+				Name:       "enabled-empty-all",
+				Enabled:    boolPtr(true),
+				Action:     "drop",
+				Status:     "all",
+				Conditions: []FilterCondition{},
+			},
+			{
+				Name:       "disabled-empty-all",
+				Enabled:    boolPtr(false),
+				Action:     "drop",
+				Status:     "all",
+				Conditions: []FilterCondition{},
+			},
+			{
+				Name:       "valid-resolved-no-conds",
+				Enabled:    boolPtr(true),
+				Action:     "allow",
+				Status:     "resolved",
+				Conditions: []FilterCondition{},
+			},
+		},
+	}
+
+	issues := ValidateAlertFilter(f)
+	hasIssue := func(field, level string) bool {
+		for _, iss := range issues {
+			if iss.Field == field && iss.Level == level {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, expectedErrField := range []string{
+		"filter.rules[0].action",
+		"filter.rules[0].status",
+		"filter.rules[0].match_mode",
+		"filter.rules[0].conditions[0].field",
+		"filter.rules[0].conditions[0].operator",
+		"filter.rules[0].conditions[0].value",
+		"filter.rules[0].conditions[1].key",
+		"filter.rules[0].conditions[1].value",
+		"filter.rules[1].conditions",
+	} {
+		if !hasIssue(expectedErrField, "error") {
+			t.Fatalf("expected error on %s, got issues: %+v", expectedErrField, issues)
+		}
+	}
+	if !hasIssue("filter.rules[2].conditions", "warning") {
+		t.Fatalf("expected warning for disabled empty rule, got issues: %+v", issues)
+	}
+	for _, iss := range issues {
+		if strings.HasPrefix(iss.Field, "filter.rules[3]") {
+			t.Fatalf("did not expect issue on valid resolved rule, got %+v", iss)
+		}
+	}
+}
+
+func TestEnvOverridesPreserveNamesTogglesAndTrackDiff(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+
+	u1 := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=env-u1"
+	u2 := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=env-u2"
+	t.Setenv("ALERT_WEBHOOK_WECHAT_URLS", u1+","+u2)
+
+	mgr, err := NewConfigManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewConfigManager failed: %v", err)
+	}
+
+	if len(mgr.EnvOverrides()) == 0 || mgr.EnvOverrides()[0] != "ALERT_WEBHOOK_WECHAT_URLS" {
+		t.Fatalf("expected ALERT_WEBHOOK_WECHAT_URLS in EnvOverrides, got %v", mgr.EnvOverrides())
+	}
+	if len(mgr.OverriddenEnvVars()) != 1 || mgr.OverriddenEnvVars()[0] != "ALERT_WEBHOOK_WECHAT_URLS" {
+		t.Fatalf("expected initial OverriddenEnvVars to contain ALERT_WEBHOOK_WECHAT_URLS, got %v", mgr.OverriddenEnvVars())
+	}
+
+	// 1. User updates target names & per-target enabled toggle without changing URLs -> preserved, no override diff!
+	cfg := mgr.Get()
+	cfg.Notifiers["wechat"] = NotifierConfig{
+		Webhooks: []WebhookTarget{
+			{Name: "运维主群", URL: u1, Enabled: boolPtr(true)},
+			{Name: "备用静默群", URL: u2, Enabled: boolPtr(false)},
+		},
+	}
+	if _, _, err := mgr.Update(cfg); err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+	if len(mgr.OverriddenEnvVars()) != 0 {
+		t.Fatalf("expected no OverriddenEnvVars when only names/toggles changed, got %v", mgr.OverriddenEnvVars())
+	}
+	gotTargets := mgr.Get().Notifiers["wechat"].AllTargets()
+	if len(gotTargets) != 2 || gotTargets[0].Name != "运维主群" || !gotTargets[0].IsEnabled() || gotTargets[1].Name != "备用静默群" || gotTargets[1].IsEnabled() {
+		t.Fatalf("expected names and enabled toggles preserved after Update, got %+v", gotTargets)
+	}
+
+	// Reload from disk and restart ConfigManager -> names & toggles remain preserved!
+	if _, err := mgr.Reload(); err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+	gotAfterReload := mgr.Get().Notifiers["wechat"].AllTargets()
+	if gotAfterReload[0].Name != "运维主群" || gotAfterReload[1].IsEnabled() {
+		t.Fatalf("expected names/toggles preserved after Reload, got %+v", gotAfterReload)
+	}
+
+	mgrRestarted, err := NewConfigManager(cfgPath)
+	if err != nil {
+		t.Fatalf("NewConfigManager restart failed: %v", err)
+	}
+	gotAfterRestart := mgrRestarted.Get().Notifiers["wechat"].AllTargets()
+	if gotAfterRestart[0].Name != "运维主群" || gotAfterRestart[1].Name != "备用静默群" || gotAfterRestart[1].IsEnabled() {
+		t.Fatalf("expected names/toggles preserved after restart, got %+v", gotAfterRestart)
+	}
+
+	// 2. Disabling the only enabled channel (client: []) stays disabled rather than resurrecting wechat.
+	disableClientCfg := mgrRestarted.Get()
+	disableClientCfg.Clients = []string{}
+	if _, _, err := mgrRestarted.Update(disableClientCfg); err != nil {
+		t.Fatalf("Update disabling last client failed: %v", err)
+	}
+	if len(mgrRestarted.Get().Clients) != 0 {
+		t.Fatalf("expected disabled client list to stay empty, got %v", mgrRestarted.Get().Clients)
+	}
+	if len(mgrRestarted.OverriddenEnvVars()) != 0 {
+		t.Fatalf("expected no OverriddenEnvVars after disabling last client, got %v", mgrRestarted.OverriddenEnvVars())
+	}
+
+	// 3. Modifying URL while env var is active writes disk config.yaml but reports conflict in OverriddenEnvVars().
+	urlEditCfg := mgrRestarted.Get()
+	urlEditCfg.Notifiers["wechat"] = NotifierConfig{
+		Webhooks: []WebhookTarget{
+			{Name: "新群", URL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=modified-by-ui"},
+		},
+	}
+	if _, _, err := mgrRestarted.Update(urlEditCfg); err != nil {
+		t.Fatalf("Update with modified URL failed: %v", err)
+	}
+	diskBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(diskBytes), "modified-by-ui") {
+		t.Fatalf("expected disk config.yaml to contain UI edit, got:\n%s", string(diskBytes))
+	}
+	if got := mgrRestarted.Get().Notifiers["wechat"].AllTargets(); len(got) != 2 || got[0].URL != u1 {
+		t.Fatalf("expected effective URLs still enforced by env var, got %+v", got)
+	}
+	if vars := mgrRestarted.OverriddenEnvVars(); len(vars) != 1 || vars[0] != "ALERT_WEBHOOK_WECHAT_URLS" {
+		t.Fatalf("expected OverriddenEnvVars to report ALERT_WEBHOOK_WECHAT_URLS conflict, got %v", vars)
+	}
+}

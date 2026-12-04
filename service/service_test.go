@@ -393,7 +393,7 @@ filter:
 	if err := json.Unmarshal(ovRec.Body.Bytes(), &ovBody); err != nil {
 		t.Fatal(err)
 	}
-	if ovBody["version"] != "1.2.1" || ovBody["setup_complete"] != true || ovBody["auth_required"] != true {
+	if ovBody["version"] != "1.3.0" || ovBody["setup_complete"] != true || ovBody["auth_required"] != true {
 		t.Fatalf("unexpected overview payload: %+v", ovBody)
 	}
 
@@ -1609,5 +1609,340 @@ notifiers: {}
 	postYAMLRec := doAuthedPOST("/api/config/yaml", string(yamlBody))
 	if postYAMLRec.Code != http.StatusOK || !strings.Contains(postYAMLRec.Body.String(), `"dingtalk"`) {
 		t.Fatalf("POST /api/config/yaml failed: %d %s", postYAMLRec.Code, postYAMLRec.Body.String())
+	}
+}
+
+func TestWebhookAlertAdvancedFilterFiringAndResolved(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	wechatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		mu.Lock()
+		bodies = append(bodies, buf.String())
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer wechatSrv.Close()
+
+	yamlCfg := `server:
+  port: "127.0.0.1:18082"
+client:
+  - wechat
+notifiers:
+  wechat:
+    webhook_url: "` + wechatSrv.URL + `"
+filter:
+  rules:
+    - name: "仅屏蔽sis Pod告警中"
+      enabled: true
+      action: "drop"
+      status: "firing"
+      match_mode: "all"
+      conditions:
+        - field: "alert_name"
+          operator: "equals"
+          value: "KubePodNotReady"
+        - field: "any"
+          operator: "contains"
+          value: "syncplant-backend/syncplant-business-sis-"
+  severity:
+    exclude:
+      - "info"
+      - "none"
+`
+	_, alertStore, _, _, srvMgr := setupTestEnv(t, yamlCfg)
+	t.Cleanup(func() { _ = srvMgr.Shutdown() })
+	router := srvMgr.BuildRouter()
+
+	sendWebhook := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/webhook-alert", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Firing KubePodNotReady for sis pod -> filtered (0 wechat calls)
+	firingSis := `{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"KubePodNotReady","severity":"warning","namespace":"syncplant-backend","pod":"syncplant-business-sis-cb84bc8d4-44qct"},"annotations":{"summary":"Pod has been in a non-ready state","description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct has been in a non-ready state for longer than 15 minutes."}}]}`
+	if rec := sendWebhook(firingSis); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on filtered firing alert, got %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(bodies) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 wechat calls for filtered firing sis pod, got %d", len(bodies))
+	}
+	mu.Unlock()
+
+	// 2. Resolved KubePodNotReady for same sis pod -> allowed (1 wechat call)
+	resolvedSis := `{"status":"resolved","alerts":[{"status":"resolved","labels":{"alertname":"KubePodNotReady","severity":"warning","namespace":"syncplant-backend","pod":"syncplant-business-sis-cb84bc8d4-44qct"},"annotations":{"summary":"Pod ready","description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct recovered"}}]}`
+	if rec := sendWebhook(resolvedSis); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on resolved alert, got %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "已恢复") {
+		mu.Unlock()
+		t.Fatalf("expected 1 resolved wechat call, got %+v", bodies)
+	}
+	mu.Unlock()
+
+	// 3. Firing KubePodNotReady for different pod -> allowed (2 wechat calls)
+	firingOther := `{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"KubePodNotReady","severity":"warning","namespace":"syncplant-backend","pod":"syncplant-other-12345"},"annotations":{"description":"Pod syncplant-backend/syncplant-other-12345 non-ready"}}]}`
+	if rec := sendWebhook(firingOther); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on other pod alert, got %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(bodies) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 wechat calls total, got %d", len(bodies))
+	}
+	mu.Unlock()
+
+	// 4. Mixed batch (batch status="firing", 1 firing sis filtered + 1 resolved sis allowed) -> sent payload uses resolved status
+	mixedBatch := `{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"KubePodNotReady","severity":"warning"},"annotations":{"description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-45scf non-ready"}},{"status":"resolved","labels":{"alertname":"KubePodNotReady","severity":"warning"},"annotations":{"description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-45vnl recovered"}}]}`
+	if rec := sendWebhook(mixedBatch); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on mixed batch, got %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(bodies) != 3 || !strings.Contains(bodies[2], "已恢复") {
+		mu.Unlock()
+		t.Fatalf("expected mixed batch resolved payload after filtering firing alert, got %+v", bodies)
+	}
+	mu.Unlock()
+
+	filteredRecs := alertStore.Query(store.AlertQuery{DeliveryState: "filtered", Page: 1, PageSize: 10})
+	if filteredRecs.Total != 2 {
+		t.Fatalf("expected 2 filtered records in alertStore, got %d", filteredRecs.Total)
+	}
+}
+
+func TestConfigEndpointsEnvOverridesAndPreviewFilter(t *testing.T) {
+	var wechatCalls atomic.Int32
+	wechatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wechatCalls.Add(1)
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer wechatSrv.Close()
+
+	u1 := wechatSrv.URL + "/1"
+	u2 := wechatSrv.URL + "/2"
+	t.Setenv("ALERT_WEBHOOK_WECHAT_URLS", u1+","+u2)
+
+	_, alertStore, _, _, srvMgr := setupTestEnv(t, "")
+	t.Cleanup(func() { _ = srvMgr.Shutdown() })
+	router := srvMgr.BuildRouter()
+
+	doJSON := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /api/config returns env_overrides and overridden_env_vars
+	getRec := doJSON(http.MethodGet, "/api/config", "")
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/config failed: %d", getRec.Code)
+	}
+	var cfgResp struct {
+		Config            config.AppConfig `json:"config"`
+		EnvOverrides      []string         `json:"env_overrides"`
+		OverriddenEnvVars []string         `json:"overridden_env_vars"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgResp.EnvOverrides) != 1 || cfgResp.EnvOverrides[0] != "ALERT_WEBHOOK_WECHAT_URLS" {
+		t.Fatalf("unexpected env_overrides: %+v", cfgResp.EnvOverrides)
+	}
+
+	// 2. POST /api/config editing webhook name & toggle preserves changes and reports empty overridden_env_vars
+	cfgResp.Config.Notifiers["wechat"] = config.NotifierConfig{
+		Webhooks: []config.WebhookTarget{
+			{Name: "告警群A", URL: u1, Enabled: testBoolPtr(true)},
+			{Name: "备用群B", URL: u2, Enabled: testBoolPtr(false)},
+		},
+	}
+	editBytes, _ := json.Marshal(cfgResp.Config)
+	saveRec := doJSON(http.MethodPost, "/api/config", string(editBytes))
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config failed: %d %s", saveRec.Code, saveRec.Body.String())
+	}
+	var saveResp struct {
+		Config            config.AppConfig `json:"config"`
+		EnvOverrides      []string         `json:"env_overrides"`
+		OverriddenEnvVars []string         `json:"overridden_env_vars"`
+	}
+	if err := json.Unmarshal(saveRec.Body.Bytes(), &saveResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(saveResp.OverriddenEnvVars) != 0 {
+		t.Fatalf("expected empty overridden_env_vars when only name/enabled edited, got %+v", saveResp.OverriddenEnvVars)
+	}
+	if targets := saveResp.Config.Notifiers["wechat"].AllTargets(); len(targets) != 2 || targets[0].Name != "告警群A" || targets[1].IsEnabled() {
+		t.Fatalf("expected preserved name & toggle in POST /api/config response, got %+v", targets)
+	}
+
+	// 3. POST /api/config changing URL reports conflict in overridden_env_vars
+	cfgResp.Config.Notifiers["wechat"] = config.NotifierConfig{
+		Webhooks: []config.WebhookTarget{
+			{Name: "改URL", URL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=blocked-by-env"},
+		},
+	}
+	conflictBytes, _ := json.Marshal(cfgResp.Config)
+	conflictRec := doJSON(http.MethodPost, "/api/config", string(conflictBytes))
+	if conflictRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config conflict failed: %d", conflictRec.Code)
+	}
+	var conflictResp struct {
+		OverriddenEnvVars []string `json:"overridden_env_vars"`
+	}
+	if err := json.Unmarshal(conflictRec.Body.Bytes(), &conflictResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(conflictResp.OverriddenEnvVars) != 1 || conflictResp.OverriddenEnvVars[0] != "ALERT_WEBHOOK_WECHAT_URLS" {
+		t.Fatalf("expected ALERT_WEBHOOK_WECHAT_URLS conflict reported, got %+v", conflictResp.OverriddenEnvVars)
+	}
+
+	// 4. PUT /api/config/yaml and POST /api/config/reload include env_overrides & overridden_env_vars
+	yamlBody, _ := json.Marshal(map[string]string{
+		"yaml": "server:\n  port: \"127.0.0.1:18082\"\nclient:\n  - wechat\nnotifiers:\n  wechat:\n    webhooks:\n      - name: \"YAML群1\"\n        url: " + fmt.Sprintf("%q", u1) + "\n      - name: \"YAML群2\"\n        url: " + fmt.Sprintf("%q", u2) + "\n",
+	})
+	yamlRec := doJSON(http.MethodPut, "/api/config/yaml", string(yamlBody))
+	if yamlRec.Code != http.StatusOK || !strings.Contains(yamlRec.Body.String(), `"overridden_env_vars":[]`) {
+		t.Fatalf("PUT /api/config/yaml unexpected response: %d %s", yamlRec.Code, yamlRec.Body.String())
+	}
+	reloadRec := doJSON(http.MethodPost, "/api/config/reload", "")
+	if reloadRec.Code != http.StatusOK || !strings.Contains(reloadRec.Body.String(), `"env_overrides":["ALERT_WEBHOOK_WECHAT_URLS"]`) {
+		t.Fatalf("POST /api/config/reload unexpected response: %d %s", reloadRec.Code, reloadRec.Body.String())
+	}
+
+	// 5. POST /api/filter/test with full alert context, severity=none, and invalid regex (400)
+	draftFilterJSON := `{
+		"rules": [
+			{
+				"name": "屏蔽sis firing",
+				"enabled": true,
+				"action": "drop",
+				"status": "firing",
+				"match_mode": "all",
+				"conditions": [
+					{"field": "alert_name", "operator": "equals", "value": "KubePodNotReady"},
+					{"field": "any", "operator": "contains", "value": "syncplant-backend/syncplant-business-sis-"}
+				]
+			}
+		],
+		"alert_name": {"include": [], "exclude": []},
+		"severity": {"include": [], "exclude": ["info", "none"]}
+	}`
+	testFiring := doJSON(http.MethodPost, "/api/filter/test", `{"status":"firing","alert_name":"KubePodNotReady","severity":"warning","description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct non-ready","filter":`+draftFilterJSON+`}`)
+	if testFiring.Code != http.StatusOK || !strings.Contains(testFiring.Body.String(), `"allowed":false`) {
+		t.Fatalf("expected firing blocked by draft filter, got %d %s", testFiring.Code, testFiring.Body.String())
+	}
+	testResolved := doJSON(http.MethodPost, "/api/filter/test", `{"status":"resolved","alert_name":"KubePodNotReady","severity":"warning","description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct resolved","filter":`+draftFilterJSON+`}`)
+	if testResolved.Code != http.StatusOK || !strings.Contains(testResolved.Body.String(), `"allowed":true`) {
+		t.Fatalf("expected resolved allowed by draft filter, got %d %s", testResolved.Code, testResolved.Body.String())
+	}
+	testNone := doJSON(http.MethodPost, "/api/filter/test", `{"status":"firing","alert_name":"Any","severity":"none","filter":`+draftFilterJSON+`}`)
+	if testNone.Code != http.StatusOK || !strings.Contains(testNone.Body.String(), `"builtin:none"`) {
+		t.Fatalf("expected builtin:none for severity=none, got %d %s", testNone.Code, testNone.Body.String())
+	}
+	badRegex := doJSON(http.MethodPost, "/api/filter/test", `{"alert_name":"A","severity":"warning","filter":{"rules":[{"action":"drop","status":"all","match_mode":"all","conditions":[{"field":"any","operator":"regex","value":"[bad"}]}]}}`)
+	if badRegex.Code != http.StatusBadRequest || !strings.Contains(badRegex.Body.String(), `"issues"`) {
+		t.Fatalf("expected 400 with issues for invalid regex, got %d %s", badRegex.Code, badRegex.Body.String())
+	}
+
+	// 6. POST /api/filter/preview against historical records in AlertStore
+	alertStore.AddBatch([]store.AlertRecord{
+		{
+			Source:        "alertmanager",
+			Status:        "firing",
+			DeliveryState: "sent",
+			AlertName:     "KubePodNotReady",
+			Severity:      "warning",
+			Description:   "Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct non-ready",
+		},
+		{
+			Source:        "alertmanager",
+			Status:        "firing",
+			DeliveryState: "sent",
+			AlertName:     "KubePodNotReady",
+			Severity:      "warning",
+			Description:   "Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-45scf non-ready",
+		},
+		{
+			Source:        "alertmanager",
+			Status:        "resolved",
+			DeliveryState: "sent",
+			AlertName:     "KubePodNotReady",
+			Severity:      "warning",
+			Description:   "Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct recovered",
+		},
+	})
+	previewRec := doJSON(http.MethodPost, "/api/filter/preview", `{"limit":20,"filter":`+draftFilterJSON+`}`)
+	if previewRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/filter/preview failed: %d %s", previewRec.Code, previewRec.Body.String())
+	}
+	var previewResp struct {
+		Total             int `json:"total"`
+		AllowedCount      int `json:"allowed_count"`
+		BlockedCount      int `json:"blocked_count"`
+		NewlyBlockedCount int `json:"newly_blocked_count"`
+		NewlyAllowedCount int `json:"newly_allowed_count"`
+		Items             []struct {
+			Status  string `json:"status"`
+			Changed bool   `json:"changed"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(previewRec.Body.Bytes(), &previewResp); err != nil {
+		t.Fatal(err)
+	}
+	if previewResp.Total != 3 || previewResp.AllowedCount != 1 || previewResp.BlockedCount != 2 || previewResp.NewlyBlockedCount != 2 {
+		t.Fatalf("unexpected filter preview summary: %+v", previewResp)
+	}
+
+	// 7. POST /api/simulate respects saved advanced filter rules
+	simFilterCfg := cfgResp.Config
+	simFilterCfg.Notifiers["wechat"] = config.NotifierConfig{
+		Webhooks: []config.WebhookTarget{
+			{Name: "YAML群1", URL: u1},
+			{Name: "YAML群2", URL: u2},
+		},
+	}
+	simFilterCfg.Filter.Rules = []config.FilterRule{
+		{
+			Name:      "屏蔽sis firing",
+			Enabled:   testBoolPtr(true),
+			Action:    "drop",
+			Status:    "firing",
+			MatchMode: "all",
+			Conditions: []config.FilterCondition{
+				{Field: "alert_name", Operator: "equals", Value: "KubePodNotReady"},
+				{Field: "any", Operator: "contains", Value: "syncplant-backend/syncplant-business-sis-"},
+			},
+		},
+	}
+	simCfgBytes, _ := json.Marshal(simFilterCfg)
+	if saveSim := doJSON(http.MethodPut, "/api/config", string(simCfgBytes)); saveSim.Code != http.StatusOK {
+		t.Fatalf("saving simulate filter failed: %d %s", saveSim.Code, saveSim.Body.String())
+	}
+
+	simFiring := doJSON(http.MethodPost, "/api/simulate", `{"status":"firing","alert_name":"KubePodNotReady","severity":"warning","description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct non-ready","send":true}`)
+	if simFiring.Code != http.StatusOK || !strings.Contains(simFiring.Body.String(), `"allowed":false`) {
+		t.Fatalf("expected simulate firing blocked, got %d %s", simFiring.Code, simFiring.Body.String())
+	}
+	if wechatCalls.Load() != 0 {
+		t.Fatalf("expected 0 wechat calls when simulate firing is blocked, got %d", wechatCalls.Load())
+	}
+	simResolved := doJSON(http.MethodPost, "/api/simulate", `{"status":"resolved","alert_name":"KubePodNotReady","severity":"warning","description":"Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct recovered","send":true}`)
+	if simResolved.Code != http.StatusOK || !strings.Contains(simResolved.Body.String(), `"allowed":true`) {
+		t.Fatalf("expected simulate resolved allowed, got %d %s", simResolved.Code, simResolved.Body.String())
+	}
+	if wechatCalls.Load() != 2 {
+		t.Fatalf("expected 2 wechat calls for simulate resolved across 2 targets, got %d", wechatCalls.Load())
 	}
 }

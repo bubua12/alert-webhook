@@ -142,6 +142,7 @@ func (sm *ServerManager) BuildRouter() *gin.Engine {
 		api.POST("/test/clickhouse", apiHandler.HandleTestClickHouse)
 		api.POST("/test/kafka", apiHandler.HandleTestKafka)
 		api.POST("/filter/test", apiHandler.HandleTestFilter)
+		api.POST("/filter/preview", apiHandler.HandlePreviewFilter)
 		api.POST("/simulate", apiHandler.HandleSimulate)
 		api.POST("/services/traffic/check", apiHandler.HandleTriggerTrafficCheck)
 		api.POST("/services/kafka/check", apiHandler.HandleTriggerKafkaCheck)
@@ -205,6 +206,7 @@ func (sm *ServerManager) serveIndex(c *gin.Context) {
 		c.String(http.StatusInternalServerError, "无法加载控制台页面")
 		return
 	}
+	c.Header("Cache-Control", "no-cache")
 	c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 }
 
@@ -244,6 +246,7 @@ func (sm *ServerManager) serveStaticSubdir(c *gin.Context, subdir, rawSubpath st
 			contentType = "application/octet-stream"
 		}
 	}
+	c.Header("Cache-Control", "no-cache")
 	c.Data(http.StatusOK, contentType, data)
 }
 

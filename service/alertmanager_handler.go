@@ -115,12 +115,7 @@ func (d *WebhookDispatcher) Handle(c *gin.Context) {
 	}
 
 	data.Alerts = allowedAlerts
-	if data.Status == "" {
-		data.Status = allowedAlerts[0].Status
-		if data.Status == "" {
-			data.Status = "firing"
-		}
-	}
+	data.Status = resolveBatchStatus(data.Status, allowedAlerts)
 
 	if len(cfg.Clients) == 0 {
 		log.Printf("[Warn] 收到 %d 条告警，但当前未启用任何通知渠道，仅记录历史", len(allowedAlerts))
@@ -261,6 +256,7 @@ func (d *WebhookDispatcher) processJob(job webhookDispatchJob) {
 		return
 	}
 	jobData.Alerts = allowedAlerts
+	jobData.Status = resolveBatchStatus(jobData.Status, allowedAlerts)
 
 	if len(cfg.Clients) == 0 {
 		recordNoClientAlerts(d.alertStore, jobData, allowedAlerts)
@@ -288,6 +284,57 @@ func (d *WebhookDispatcher) logBackpressure(alertCount int) {
 	}
 }
 
+func buildFilterInputFromAlert(source string, data template.Data, alert template.Alert) config.AlertFilterInput {
+	status := strings.TrimSpace(alert.Status)
+	if status == "" {
+		status = strings.TrimSpace(data.Status)
+	}
+	if status == "" {
+		status = "firing"
+	}
+	return config.AlertFilterInput{
+		Source:      source,
+		Status:      status,
+		AlertName:   alert.Labels["alertname"],
+		Severity:    alert.Labels["severity"],
+		Instance:    alert.Labels["instance"],
+		Summary:     alert.Annotations["summary"],
+		Description: alert.Annotations["description"],
+		Labels:      alert.Labels,
+		Annotations: alert.Annotations,
+	}
+}
+
+func resolveBatchStatus(current string, alerts []template.Alert) string {
+	unified := ""
+	same := len(alerts) > 0
+	for _, a := range alerts {
+		s := strings.TrimSpace(a.Status)
+		if s == "" {
+			same = false
+			break
+		}
+		if unified == "" {
+			unified = s
+		} else if !strings.EqualFold(unified, s) {
+			same = false
+			break
+		}
+	}
+	if same && unified != "" {
+		return unified
+	}
+	if cur := strings.TrimSpace(current); cur != "" {
+		return cur
+	}
+	if len(alerts) > 0 {
+		if first := strings.TrimSpace(alerts[0].Status); first != "" {
+			return first
+		}
+	}
+	return "firing"
+}
+
 func evaluateAndRecordFiltered(cfg *config.AppConfig, data template.Data, alertStore *store.AlertStore) ([]template.Alert, int, int) {
 	allowedAlerts := make([]template.Alert, 0, len(data.Alerts))
 	var filteredRecords []store.AlertRecord
@@ -295,7 +342,6 @@ func evaluateAndRecordFiltered(cfg *config.AppConfig, data template.Data, alertS
 	noneCount := 0
 
 	for _, alert := range data.Alerts {
-		alertName := alert.Labels["alertname"]
 		severity := alert.Labels["severity"]
 
 		if strings.EqualFold(severity, "none") {
@@ -306,7 +352,7 @@ func evaluateAndRecordFiltered(cfg *config.AppConfig, data template.Data, alertS
 			continue
 		}
 
-		decision := cfg.EvaluateAlertFilter(alertName, severity)
+		decision := cfg.EvaluateAlert(buildFilterInputFromAlert("alertmanager", data, alert))
 		if decision.Allowed {
 			allowedAlerts = append(allowedAlerts, alert)
 		} else {

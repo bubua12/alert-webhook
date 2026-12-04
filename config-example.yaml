@@ -1,4 +1,4 @@
-# Alert Webhook Notifier v1.2.1 示例配置文件
+# Alert Webhook Notifier v1.3.0 示例配置文件
 # 说明：
 # 1. 支持零配置启动：即使缺少或留空部分配置，服务也可正常启动，随后可通过 Web 控制台 (http://localhost:18082) 在线配置并热生效。
 # 2. 完全向后兼容 v1.0/v1.1 配置文件结构；所有选项也可通过 ALERT_WEBHOOK_* 环境变量覆盖。
@@ -106,10 +106,24 @@ kafka_monitor:
 
 # 告警过滤规则配置（可选）
 # 说明：
-# 1. 支持 * 通配符，如 "High*" 匹配前缀、"*Test*" 匹配包含
-# 2. exclude 规则优先级高于 include 规则
-# 3. alert_name 与 severity 两个维度需同时通过才会推送
+# 1. 执行顺序：高级多维规则 rules（按顺序命中即停） -> 基础快捷规则 alert_name / severity -> 默认放行
+# 2. rules 支持按状态 (all / firing / resolved) 及任意字段 (any / alert_name / severity / instance / summary / description / source / label / annotation) 组合过滤
+# 3. 兼容旧版 alert_name / severity 规则：支持 * 通配符，exclude 优先级高于 include
 filter:
+  rules: []
+    # 示例：仅屏蔽特定 K8s Pod 的“告警中”通知，已恢复通知仍正常发送
+    # - name: "屏蔽 syncplant-business-sis Pod 告警风暴（仅告警中）"
+    #   enabled: true
+    #   action: "drop"          # drop（拦截）| allow（直接放行）
+    #   status: "firing"        # all（全部）| firing（仅告警中）| resolved（仅已恢复）
+    #   match_mode: "all"       # all（AND 满足全部）| any（OR 满足任一）
+    #   conditions:
+    #     - field: "alert_name"
+    #       operator: "equals"
+    #       value: "KubePodNotReady"
+    #     - field: "description"
+    #       operator: "contains"
+    #       value: "syncplant-backend/syncplant-business-sis-"
   alert_name:
     include: []
       # - "HighCPU*"

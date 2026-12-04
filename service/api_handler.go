@@ -19,7 +19,7 @@ import (
 	"github.com/prometheus/alertmanager/template"
 )
 
-const appVersion = "1.2.1"
+const appVersion = "1.3.0"
 
 // APIHandler implements the REST control-plane and health endpoints.
 type APIHandler struct {
@@ -202,6 +202,21 @@ func (h *APIHandler) HandleClearAlerts(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
+func (h *APIHandler) configEnvMetadata() ([]string, []string) {
+	if h.cfgMgr == nil {
+		return []string{}, []string{}
+	}
+	envOverrides := h.cfgMgr.EnvOverrides()
+	if envOverrides == nil {
+		envOverrides = []string{}
+	}
+	overriddenEnvVars := h.cfgMgr.OverriddenEnvVars()
+	if overriddenEnvVars == nil {
+		overriddenEnvVars = []string{}
+	}
+	return envOverrides, overriddenEnvVars
+}
+
 // HandleGetConfig serves GET /api/config.
 func (h *APIHandler) HandleGetConfig(c *gin.Context) {
 	cfg := h.cfgMgr.Get()
@@ -209,17 +224,15 @@ func (h *APIHandler) HandleGetConfig(c *gin.Context) {
 	if warnings == nil {
 		warnings = []config.ValidationIssue{}
 	}
-	envOverrides := h.cfgMgr.EnvOverrides()
-	if envOverrides == nil {
-		envOverrides = []string{}
-	}
+	envOverrides, overriddenEnvVars := h.configEnvMetadata()
 
 	c.JSON(http.StatusOK, gin.H{
-		"config":        cfg,
-		"config_path":   h.cfgMgr.ConfigPath(),
-		"yaml":          h.cfgMgr.RawYAML(),
-		"warnings":      warnings,
-		"env_overrides": envOverrides,
+		"config":              cfg,
+		"config_path":         h.cfgMgr.ConfigPath(),
+		"yaml":                h.cfgMgr.RawYAML(),
+		"warnings":            warnings,
+		"env_overrides":       envOverrides,
+		"overridden_env_vars": overriddenEnvVars,
 	})
 }
 
@@ -239,13 +252,16 @@ func (h *APIHandler) HandleUpdateConfig(c *gin.Context) {
 	if warnings == nil {
 		warnings = []config.ValidationIssue{}
 	}
+	envOverrides, overriddenEnvVars := h.configEnvMetadata()
 
 	c.JSON(http.StatusOK, gin.H{
-		"ok":               true,
-		"config":           h.cfgMgr.Get(),
-		"yaml":             h.cfgMgr.RawYAML(),
-		"warnings":         warnings,
-		"restart_required": restartRequired,
+		"ok":                  true,
+		"config":              h.cfgMgr.Get(),
+		"yaml":                h.cfgMgr.RawYAML(),
+		"warnings":            warnings,
+		"restart_required":    restartRequired,
+		"env_overrides":       envOverrides,
+		"overridden_env_vars": overriddenEnvVars,
 	})
 }
 
@@ -267,13 +283,16 @@ func (h *APIHandler) HandleUpdateConfigYAML(c *gin.Context) {
 	if warnings == nil {
 		warnings = []config.ValidationIssue{}
 	}
+	envOverrides, overriddenEnvVars := h.configEnvMetadata()
 
 	c.JSON(http.StatusOK, gin.H{
-		"ok":               true,
-		"config":           h.cfgMgr.Get(),
-		"yaml":             h.cfgMgr.RawYAML(),
-		"warnings":         warnings,
-		"restart_required": restartRequired,
+		"ok":                  true,
+		"config":              h.cfgMgr.Get(),
+		"yaml":                h.cfgMgr.RawYAML(),
+		"warnings":            warnings,
+		"restart_required":    restartRequired,
+		"env_overrides":       envOverrides,
+		"overridden_env_vars": overriddenEnvVars,
 	})
 }
 
@@ -287,12 +306,15 @@ func (h *APIHandler) HandleReloadConfig(c *gin.Context) {
 	if warnings == nil {
 		warnings = []config.ValidationIssue{}
 	}
+	envOverrides, overriddenEnvVars := h.configEnvMetadata()
 
 	c.JSON(http.StatusOK, gin.H{
-		"ok":       true,
-		"config":   h.cfgMgr.Get(),
-		"yaml":     h.cfgMgr.RawYAML(),
-		"warnings": warnings,
+		"ok":                  true,
+		"config":              h.cfgMgr.Get(),
+		"yaml":                h.cfgMgr.RawYAML(),
+		"warnings":            warnings,
+		"env_overrides":       envOverrides,
+		"overridden_env_vars": overriddenEnvVars,
 	})
 }
 
@@ -469,9 +491,16 @@ func (h *APIHandler) HandleTestKafka(c *gin.Context) {
 // HandleTestFilter serves POST /api/filter/test.
 func (h *APIHandler) HandleTestFilter(c *gin.Context) {
 	var req struct {
-		AlertName string              `json:"alert_name"`
-		Severity  string              `json:"severity"`
-		Filter    *config.AlertFilter `json:"filter"`
+		Source      string              `json:"source"`
+		Status      string              `json:"status"`
+		AlertName   string              `json:"alert_name"`
+		Severity    string              `json:"severity"`
+		Instance    string              `json:"instance"`
+		Summary     string              `json:"summary"`
+		Description string              `json:"description"`
+		Labels      map[string]string   `json:"labels"`
+		Annotations map[string]string   `json:"annotations"`
+		Filter      *config.AlertFilter `json:"filter"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数格式错误: " + err.Error()})
@@ -481,9 +510,181 @@ func (h *APIHandler) HandleTestFilter(c *gin.Context) {
 	cfg := h.cfgMgr.Get()
 	if req.Filter != nil {
 		cfg.Filter = *req.Filter
+		cfg = cfg.Clone()
+		cfg.ApplyDefaults()
+		issues := config.ValidateAlertFilter(cfg.Filter)
+		if config.HasValidationErrors(issues) {
+			h.writeConfigError(c, &config.ValidationError{Issues: issues})
+			return
+		}
 	}
-	decision := cfg.EvaluateAlertFilter(req.AlertName, req.Severity)
+
+	sev := strings.TrimSpace(req.Severity)
+	if sev == "" && req.Labels != nil {
+		sev = strings.TrimSpace(req.Labels["severity"])
+	}
+	if strings.EqualFold(sev, "none") {
+		c.JSON(http.StatusOK, config.FilterDecision{
+			Allowed: false,
+			Reason:  "告警级别为 none（无效告警）",
+			Rule:    "builtin:none",
+		})
+		return
+	}
+
+	status := strings.TrimSpace(req.Status)
+	if status == "" {
+		status = "firing"
+	}
+
+	decision := cfg.EvaluateAlert(config.AlertFilterInput{
+		Source:      strings.TrimSpace(req.Source),
+		Status:      status,
+		AlertName:   req.AlertName,
+		Severity:    req.Severity,
+		Instance:    req.Instance,
+		Summary:     req.Summary,
+		Description: req.Description,
+		Labels:      req.Labels,
+		Annotations: req.Annotations,
+	})
 	c.JSON(http.StatusOK, decision)
+}
+
+type filterPreviewItem struct {
+	ID                    string                `json:"id"`
+	Timestamp             string                `json:"timestamp"`
+	Source                string                `json:"source"`
+	Status                string                `json:"status"`
+	AlertName             string                `json:"alert_name"`
+	Severity              string                `json:"severity"`
+	SeverityCode          string                `json:"severity_code"`
+	Instance              string                `json:"instance"`
+	Summary               string                `json:"summary"`
+	Description           string                `json:"description"`
+	Labels                map[string]string     `json:"labels"`
+	Annotations           map[string]string     `json:"annotations"`
+	OriginalDeliveryState string                `json:"original_delivery_state"`
+	CurrentAllowed        bool                  `json:"current_allowed"`
+	Decision              config.FilterDecision `json:"decision"`
+	Changed               bool                  `json:"changed"`
+}
+
+func evaluateAlertRecordWithBuiltin(cfg *config.AppConfig, rec store.AlertRecord) config.FilterDecision {
+	sev := strings.TrimSpace(rec.Severity)
+	if sev == "" && rec.Labels != nil {
+		sev = strings.TrimSpace(rec.Labels["severity"])
+	}
+	if strings.EqualFold(sev, "none") {
+		return config.FilterDecision{
+			Allowed: false,
+			Reason:  "告警级别为 none（无效告警）",
+			Rule:    "builtin:none",
+		}
+	}
+	status := strings.TrimSpace(rec.Status)
+	if status == "" {
+		status = "firing"
+	}
+	return cfg.EvaluateAlert(config.AlertFilterInput{
+		Source:      rec.Source,
+		Status:      status,
+		AlertName:   rec.AlertName,
+		Severity:    rec.Severity,
+		Instance:    rec.Instance,
+		Summary:     rec.Summary,
+		Description: rec.Description,
+		Labels:      rec.Labels,
+		Annotations: rec.Annotations,
+	})
+}
+
+// HandlePreviewFilter serves POST /api/filter/preview to dry-run a draft filter against recent alerts.
+func (h *APIHandler) HandlePreviewFilter(c *gin.Context) {
+	var req struct {
+		Filter *config.AlertFilter `json:"filter"`
+		Limit  int                 `json:"limit"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数格式错误: " + err.Error()})
+		return
+	}
+
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	savedCfg := h.cfgMgr.Get()
+	draftCfg := savedCfg.Clone()
+	if req.Filter != nil {
+		draftCfg.Filter = *req.Filter
+		draftCfg = draftCfg.Clone()
+		draftCfg.ApplyDefaults()
+		issues := config.ValidateAlertFilter(draftCfg.Filter)
+		if config.HasValidationErrors(issues) {
+			h.writeConfigError(c, &config.ValidationError{Issues: issues})
+			return
+		}
+	}
+
+	var records []store.AlertRecord
+	if h.alertStore != nil {
+		records = h.alertStore.Recent(limit)
+	}
+
+	items := make([]filterPreviewItem, 0, len(records))
+	allowedCount := 0
+	blockedCount := 0
+	newlyBlockedCount := 0
+	newlyAllowedCount := 0
+
+	for _, rec := range records {
+		currDec := evaluateAlertRecordWithBuiltin(savedCfg, rec)
+		draftDec := evaluateAlertRecordWithBuiltin(draftCfg, rec)
+		if draftDec.Allowed {
+			allowedCount++
+		} else {
+			blockedCount++
+		}
+		changed := currDec.Allowed != draftDec.Allowed
+		if currDec.Allowed && !draftDec.Allowed {
+			newlyBlockedCount++
+		} else if !currDec.Allowed && draftDec.Allowed {
+			newlyAllowedCount++
+		}
+
+		items = append(items, filterPreviewItem{
+			ID:                    rec.ID,
+			Timestamp:             rec.Timestamp,
+			Source:                rec.Source,
+			Status:                rec.Status,
+			AlertName:             rec.AlertName,
+			Severity:              rec.Severity,
+			SeverityCode:          rec.SeverityCode,
+			Instance:              rec.Instance,
+			Summary:               rec.Summary,
+			Description:           rec.Description,
+			Labels:                rec.Labels,
+			Annotations:           rec.Annotations,
+			OriginalDeliveryState: rec.DeliveryState,
+			CurrentAllowed:        currDec.Allowed,
+			Decision:              draftDec,
+			Changed:               changed,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"total":               len(items),
+		"allowed_count":       allowedCount,
+		"blocked_count":       blockedCount,
+		"newly_blocked_count": newlyBlockedCount,
+		"newly_allowed_count": newlyAllowedCount,
+		"items":               items,
+	})
 }
 
 // HandleSimulate serves POST /api/simulate.
@@ -563,7 +764,7 @@ func (h *APIHandler) HandleSimulate(c *gin.Context) {
 			Rule:    "builtin:none",
 		}
 	} else {
-		decision = cfg.EvaluateAlertFilter(alertName, severity)
+		decision = cfg.EvaluateAlert(buildFilterInputFromAlert("test", data, alert))
 	}
 
 	previews := gin.H{

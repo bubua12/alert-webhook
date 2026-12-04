@@ -55,6 +55,7 @@ const state = {
   currentCleanup: null,
   currentRefresh: null,
   shouldPauseRefresh: null,
+  pendingRouteParams: null,
   autoRefresh: true,
   refreshTimer: null,
   refreshInFlight: false,
@@ -271,8 +272,15 @@ export function openAlertDetail(record) {
     title: record.alert_name || '告警详情',
     subtitle: `${formatTimestamp(record.timestamp)} · ${record.id || ''}`,
     bodyHtml,
-    footerHtml: '<button id="drawer-copy-json" class="btn btn-secondary btn-sm" type="button">复制原始 JSON</button>',
+    footerHtml: `
+      <button id="drawer-create-filter" class="btn btn-secondary btn-sm" type="button">快速创建过滤规则</button>
+      <button id="drawer-copy-json" class="btn btn-secondary btn-sm" type="button">复制原始 JSON</button>
+    `,
     onMounted: (_body, footer) => {
+      footer?.querySelector('#drawer-create-filter')?.addEventListener('click', () => {
+        closeDrawer();
+        navigate('config', { force: true, params: { tab: 'filter', seedAlert: record } });
+      });
       footer?.querySelector('#drawer-copy-json')?.addEventListener('click', async () => {
         const ok = await copyToClipboard(JSON.stringify(record, null, 2));
         showToast(ok ? '已复制告警 JSON 到剪贴板' : '复制失败', ok ? 'success' : 'error');
@@ -613,6 +621,9 @@ function setMobileSidebarOpen(open) {
 
 export function navigate(routeKey, options = {}) {
   const target = ROUTES[routeKey] ? routeKey : 'dashboard';
+  if (options.params !== undefined) {
+    state.pendingRouteParams = options.params;
+  }
   if (window.location.hash !== `#/${target}`) {
     window.location.hash = `#/${target}`;
     if (!options.force) return;
@@ -623,6 +634,11 @@ export function navigate(routeKey, options = {}) {
 function createViewContext() {
   return {
     navigate,
+    consumeRouteParams: () => {
+      const params = state.pendingRouteParams;
+      state.pendingRouteParams = null;
+      return params;
+    },
     toast: showToast,
     openDrawer,
     closeDrawer,

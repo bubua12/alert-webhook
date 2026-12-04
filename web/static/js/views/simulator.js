@@ -55,6 +55,22 @@ const PRESETS = [
     },
   },
   {
+    id: 'k8s-pod-not-ready',
+    label: 'K8s Pod 异常',
+    data: {
+      status: 'firing',
+      alert_name: 'KubePodNotReady',
+      severity: 'warning',
+      instance: '',
+      summary: 'Pod has been in a non-ready state for more than 15 minutes.',
+      description: 'Pod syncplant-backend/syncplant-business-sis-cb84bc8d4-44qct has been in a non-ready state for longer than 15 minutes.',
+      labels: [
+        { k: 'namespace', v: 'syncplant-backend' },
+        { k: 'pod', v: 'syncplant-business-sis-cb84bc8d4-44qct' },
+      ],
+    },
+  },
+  {
     id: 'filtered-test',
     label: '测试告警(被拦截)',
     data: {

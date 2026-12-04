@@ -193,6 +193,7 @@ export const api = {
   testClickHouse: (cfg) => request('/api/test/clickhouse', { method: 'POST', body: cfg || {}, timeoutMs: 30000 }),
   testKafka: (cfg) => request('/api/test/kafka', { method: 'POST', body: cfg || {}, timeoutMs: 30000 }),
   testFilter: (payload) => request('/api/filter/test', { method: 'POST', body: payload }),
+  previewFilter: (payload) => request('/api/filter/preview', { method: 'POST', body: payload }),
   simulate: (payload) => request('/api/simulate', { method: 'POST', body: payload, timeoutMs: 30000 }),
   triggerTrafficCheck: () => request('/api/services/traffic/check', { method: 'POST' }),
   triggerKafkaCheck: () => request('/api/services/kafka/check', { method: 'POST' }),
