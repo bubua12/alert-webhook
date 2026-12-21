@@ -1,7 +1,7 @@
 <h1 align="center">Alertmanager Webhook Notifier</h1>
 <p align="center">一站式 Prometheus 告警路由转发中心：并发推送企业微信 / 钉钉 / 飞书，支持多维过滤、大流量与 Kafka 积压巡检，内置零依赖 Web 控制台</p>
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.3.0-brightgreen.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v1.3.1-brightgreen.svg" alt="Version">
   <img src="https://img.shields.io/badge/Go-1.24-blue.svg" alt="Go Version">
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Docker-lightgrey.svg" alt="Platform">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">

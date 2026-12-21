@@ -393,7 +393,7 @@ filter:
 	if err := json.Unmarshal(ovRec.Body.Bytes(), &ovBody); err != nil {
 		t.Fatal(err)
 	}
-	if ovBody["version"] != "1.3.0" || ovBody["setup_complete"] != true || ovBody["auth_required"] != true {
+	if ovBody["version"] != "1.3.1" || ovBody["setup_complete"] != true || ovBody["auth_required"] != true {
 		t.Fatalf("unexpected overview payload: %+v", ovBody)
 	}
 

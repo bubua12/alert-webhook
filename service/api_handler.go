@@ -19,7 +19,7 @@ import (
 	"github.com/prometheus/alertmanager/template"
 )
 
-const appVersion = "1.3.0"
+const appVersion = "1.3.1"
 
 // APIHandler implements the REST control-plane and health endpoints.
 type APIHandler struct {
