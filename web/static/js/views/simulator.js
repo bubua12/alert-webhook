@@ -88,10 +88,10 @@ const PRESETS = [
 ];
 
 function mapFontColorClass(rawColor) {
-  const c = String(rawColor || '').toLowerCase();
+  const c = String(rawColor || '').trim().toLowerCase();
   if (c === 'red' || c === '#ff0000' || c === '#ff7f0e') return 'sim-c-red';
   if (c === 'warning' || c === '#ffd700') return 'sim-c-warn';
-  if (c === 'green') return 'sim-c-green';
+  if (c === 'green' || c === 'info') return 'sim-c-green';
   if (c === 'comment') return 'sim-c-muted';
   return 'sim-c-ink';
 }
@@ -104,31 +104,100 @@ function renderFormattedLine(escapedLine) {
   );
   // Bold markdown **...**
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  // Inline code `...`
+  out = out.replace(/`([^`]+)`/g, '<code class="sim-inline-code">$1</code>');
   return out;
 }
 
 function renderChatPreviewHtml(rawText) {
-  const escaped = escapeHtml(rawText || '');
+  const escaped = escapeHtml(rawText || '').replace(/\r\n?/g, '\n');
   const lines = escaped.split('\n');
-  return lines
-    .map((line) => {
-      const trimmed = line.trim();
-      if (trimmed === '&gt; ---' || trimmed === '&gt;---' || trimmed === '---') {
-        return '<div class="sim-divider"></div>';
+  const html = [];
+  let quoteItems = [];
+  let inCodeBlock = false;
+  let codeInQuote = false;
+  let codeLines = [];
+
+  function flushQuote() {
+    if (quoteItems.length > 0) {
+      html.push(`<div class="sim-quote-block">${quoteItems.join('')}</div>`);
+      quoteItems = [];
+    }
+  }
+
+  function flushCodeBlock() {
+    const codeHtml = `<pre class="sim-code-block">${codeLines.join('\n')}</pre>`;
+    if (codeInQuote) {
+      quoteItems.push(codeHtml);
+    } else {
+      flushQuote();
+      html.push(codeHtml);
+    }
+    inCodeBlock = false;
+    codeInQuote = false;
+    codeLines = [];
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (inCodeBlock) {
+      const inner = codeInQuote ? line.replace(/^&gt;\s?/, '') : line;
+      if (/^```\s*$/.test(inner.trim())) {
+        flushCodeBlock();
+      } else {
+        codeLines.push(inner);
       }
-      if (line.startsWith('### ')) {
-        return `<div class="sim-heading">${renderFormattedLine(line.slice(4))}</div>`;
+      continue;
+    }
+
+    if (trimmed === '&gt; ---' || trimmed === '&gt;---' || trimmed === '---') {
+      flushQuote();
+      html.push('<div class="sim-divider"></div>');
+      continue;
+    }
+
+    if (line.startsWith('### ')) {
+      flushQuote();
+      html.push(`<div class="sim-heading">${renderFormattedLine(line.slice(4))}</div>`);
+      continue;
+    }
+
+    if (line.startsWith('&gt;')) {
+      const inner = line.replace(/^&gt;\s?/, '');
+      if (/^```[^`]*$/.test(inner.trim())) {
+        inCodeBlock = true;
+        codeInQuote = true;
+        codeLines = [];
+        continue;
       }
-      if (line.startsWith('&gt;')) {
-        const inner = line.replace(/^&gt;\s?/, '');
-        return `<div class="sim-quote-line">${renderFormattedLine(inner)}</div>`;
-      }
-      if (!trimmed) {
-        return '<div style="height:6px;"></div>';
-      }
-      return `<div class="sim-line">${renderFormattedLine(line)}</div>`;
-    })
-    .join('');
+      quoteItems.push(`<div class="sim-quote-line">${renderFormattedLine(inner)}</div>`);
+      continue;
+    }
+
+    if (/^```[^`]*$/.test(trimmed)) {
+      flushQuote();
+      inCodeBlock = true;
+      codeInQuote = false;
+      codeLines = [];
+      continue;
+    }
+
+    if (!trimmed) {
+      flushQuote();
+      html.push('<div style="height:6px;"></div>');
+      continue;
+    }
+
+    flushQuote();
+    html.push(`<div class="sim-line">${renderFormattedLine(line)}</div>`);
+  }
+
+  if (inCodeBlock) {
+    flushCodeBlock();
+  }
+  flushQuote();
+
+  return html.join('');
 }
 
 function isConfiguredWebhookUrl(rawUrl) {
